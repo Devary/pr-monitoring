@@ -62,6 +62,14 @@ GITHUB_OWNER=your-org-or-user
 GITHUB_REPOS=repo-one,repo-two
 ```
 
+You can also optionally add display mappings for people, repos, and PR labels:
+
+```bash
+PR_PEOPLE={"octocat":{"name":"Mona","url":"https://github.com/octocat"}}
+PR_REPO_LINKS={"repo-one":"https://github.com/your-org-or-user/repo-one"}
+PR_LINK_LABELS={"repo-one#123":"frontend auth fix"}
+```
+
 ### 3) Run it
 
 ```bash
@@ -97,6 +105,11 @@ Then open <http://localhost:8000/report.html>.
 - `PR_LARGE_DIFF_LINES` — defaults to `800`
 - `PR_LARGE_FILE_COUNT` — defaults to `25`
 - `PR_MIN_BODY_CHARS` — defaults to `80`
+
+### Optional display configuration
+- `PR_PEOPLE` — JSON object mapping GitHub login to a display name and optional profile link
+- `PR_REPO_LINKS` — JSON object mapping repo name to repo URL for the HTML report
+- `PR_LINK_LABELS` — JSON object mapping `repo#number` to a custom PR label in the report
 
 ## Detection strategy
 

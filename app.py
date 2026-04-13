@@ -18,6 +18,52 @@ HTML_PATH = OUTPUT_DIR / "report.html"
 USER_AGENT = "pr-monitoring-mvp/0.1"
 
 
+def parse_json_env(name, default=None):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default if default is not None else {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"Invalid JSON in environment variable {name}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(value, dict):
+        print(f"Environment variable {name} must be a JSON object", file=sys.stderr)
+        sys.exit(1)
+    return value
+
+
+def load_alias_config():
+    return {
+        "people": parse_json_env("PR_PEOPLE", {}),
+        "repos": parse_json_env("PR_REPO_LINKS", {}),
+        "prs": parse_json_env("PR_LINK_LABELS", {}),
+    }
+
+
+def person_meta(login, aliases):
+    item = aliases.get("people", {}).get(login, {})
+    if isinstance(item, str):
+        return {"name": item, "url": ""}
+    if isinstance(item, dict):
+        return {
+            "name": item.get("name") or login,
+            "url": item.get("url") or "",
+        }
+    return {"name": login, "url": ""}
+
+
+def repo_link(repo, aliases):
+    value = aliases.get("repos", {}).get(repo, "")
+    return value if isinstance(value, str) else ""
+
+
+def pr_label(repo, number, aliases):
+    key = f"{repo}#{number}"
+    value = aliases.get("prs", {}).get(key, "")
+    return value if isinstance(value, str) else ""
+
+
 def load_dotenv(path):
     env_path = Path(path)
     if not env_path.exists():
@@ -117,13 +163,20 @@ def detect_red_flags(pr, details, reviews):
     return flags
 
 
-def summarize_pr(repo, pr, details, reviews):
+def summarize_pr(repo, pr, details, reviews, aliases):
     flags = detect_red_flags(pr, details, reviews)
+    author_login = (pr.get("user") or {}).get("login", "")
+    author = person_meta(author_login, aliases)
+    number = pr.get("number")
     return {
         "repo": repo,
-        "number": pr.get("number"),
+        "repo_url": repo_link(repo, aliases),
+        "number": number,
+        "pr_label": pr_label(repo, number, aliases),
         "title": normalize_text(pr.get("title")),
-        "author": (pr.get("user") or {}).get("login", ""),
+        "author": author_login,
+        "author_name": author["name"],
+        "author_url": author["url"],
         "state": "draft" if details.get("draft") else pr.get("state", "open"),
         "created_days_ago": days_since(pr.get("created_at")),
         "updated_days_ago": days_since(pr.get("updated_at")),
@@ -139,7 +192,7 @@ def summarize_pr(repo, pr, details, reviews):
     }
 
 
-def fetch_repo_pull_requests(owner, repo, token):
+def fetch_repo_pull_requests(owner, repo, token, aliases):
     prs = github_request(
         f"/repos/{owner}/{repo}/pulls",
         token,
@@ -150,15 +203,15 @@ def fetch_repo_pull_requests(owner, repo, token):
         number = pr.get("number")
         details = github_request(f"/repos/{owner}/{repo}/pulls/{number}", token)
         reviews = github_request(f"/repos/{owner}/{repo}/pulls/{number}/reviews", token, params={"per_page": 100})
-        rows.append(summarize_pr(repo, pr, details, reviews))
+        rows.append(summarize_pr(repo, pr, details, reviews, aliases))
     return rows
 
 
 def write_csv(rows):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     fieldnames = [
-        "repo", "number", "title", "author", "state", "created_days_ago", "updated_days_ago",
-        "additions", "deletions", "changed_files", "comments", "commits",
+        "repo", "repo_url", "number", "pr_label", "title", "author", "author_name", "author_url", "state",
+        "created_days_ago", "updated_days_ago", "additions", "deletions", "changed_files", "comments", "commits",
         "mergeable_state", "review_count", "red_flags", "html_url"
     ]
     with CSV_PATH.open("w", newline="", encoding="utf-8") as handle:
@@ -176,12 +229,19 @@ def render_html(rows):
             f'<span class="flag">{html.escape(flag.strip())}</span>'
             for flag in row["red_flags"].split("|") if flag.strip()
         ) or '<span class="flag okflag">clean</span>'
+        repo_html = html.escape(row['repo'])
+        if row.get('repo_url'):
+            repo_html = f'<a href="{html.escape(row["repo_url"])}">{repo_html}</a>'
+        author_html = html.escape(row['author_name'] or row['author'])
+        if row.get('author_url'):
+            author_html = f'<a href="{html.escape(row["author_url"])}">{author_html}</a>'
+        pr_text = row['pr_label'] or f"#{row['number']}"
         cards.append(f"""
         <tr class=\"{severity}\">
-          <td>{html.escape(row['repo'])}</td>
-          <td><a href=\"{html.escape(row['html_url'])}\">#{row['number']}</a></td>
+          <td>{repo_html}</td>
+          <td><a href=\"{html.escape(row['html_url'])}\">{html.escape(pr_text)}</a></td>
           <td>{html.escape(row['title'])}</td>
-          <td>{html.escape(row['author'])}</td>
+          <td>{author_html}</td>
           <td>{html.escape(str(row['state']))}</td>
           <td>{html.escape(str(row['updated_days_ago']))}</td>
           <td>{html.escape(str(row['changed_files']))}</td>
@@ -240,11 +300,12 @@ def main():
     owner = env("GITHUB_OWNER", required=True)
     repos = parse_repos(env("GITHUB_REPOS", required=True))
     token = env("GITHUB_TOKEN", required=True)
+    aliases = load_alias_config()
 
     all_rows = []
     try:
         for repo in repos:
-            all_rows.extend(fetch_repo_pull_requests(owner, repo, token))
+            all_rows.extend(fetch_repo_pull_requests(owner, repo, token, aliases))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         print(f"GitHub API error: {exc.code} {exc.reason}\n{body}", file=sys.stderr)
