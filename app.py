@@ -194,7 +194,7 @@ def detect_red_flags(pr, details, reviews):
     return flags
 
 
-def summarize_pr(repo, pr, details, reviews, aliases, latest_comment_stats):
+def summarize_pr(repo, pr, details, reviews, aliases, latest_comment_stats, review_comments):
     flags = detect_red_flags(pr, details, reviews)
     author_login = (pr.get("user") or {}).get("login", "")
     author = person_meta(author_login, aliases)
@@ -225,6 +225,7 @@ def summarize_pr(repo, pr, details, reviews, aliases, latest_comment_stats):
         "jira_keys": [],
         "jira_statuses": [],
         "jira_summaries": [],
+        "review_comments_data": review_comments,
     }
 
 
@@ -276,8 +277,23 @@ def fetch_repo_pull_requests(owner, repo, token, aliases):
         number = pr.get("number")
         details = github_request(f"/repos/{owner}/{repo}/pulls/{number}", token)
         reviews = github_request(f"/repos/{owner}/{repo}/pulls/{number}/reviews", token, params={"per_page": 100})
+        review_comments_raw = github_request(f"/repos/{owner}/{repo}/pulls/{number}/comments", token, params={"per_page": 100})
+        review_comments = []
+        for comment in review_comments_raw:
+            review_comments.append({
+                "id": comment.get("id"),
+                "user": (comment.get("user") or {}).get("login", ""),
+                "body": comment.get("body", ""),
+                "path": comment.get("path", ""),
+                "line": comment.get("line") or comment.get("original_line") or comment.get("position"),
+                "commit_id": comment.get("commit_id", ""),
+                "created_at": comment.get("created_at", ""),
+                "updated_at": comment.get("updated_at", ""),
+                "html_url": comment.get("html_url", ""),
+                "state": str(comment.get("state", "")),
+            })
         latest_comment_stats = fetch_latest_commit_comment_stats(owner, repo, number, details, token)
-        rows.append(summarize_pr(repo, pr, details, reviews, aliases, latest_comment_stats))
+        rows.append(summarize_pr(repo, pr, details, reviews, aliases, latest_comment_stats, review_comments))
     return rows
 
 
@@ -458,6 +474,7 @@ def render_html(pr_rows, repo_user, repo_rows, jira_tickets):
         jira_keys_html = "<br>".join(html.escape(item) for item in row.get("jira_keys", [])) or '<span class="muted">—</span>'
         jira_statuses_html = "<br>".join(html.escape(item) for item in row.get("jira_statuses", [])) or '<span class="muted">—</span>'
         jira_summaries_html = "<br>".join(html.escape(item) for item in row.get("jira_summaries", [])) or '<span class="muted">—</span>'
+        comments_payload = html.escape(json.dumps(row.get("review_comments_data", [])))
         pr_cards.append(f"""
         <tr class=\"{severity}\">
           <td>{repo_html}</td>
@@ -468,7 +485,7 @@ def render_html(pr_rows, repo_user, repo_rows, jira_tickets):
           <td>{jira_statuses_html}</td>
           <td>{jira_summaries_html}</td>
           <td>{html.escape(str(row['state']))}</td>
-          <td>{html.escape(str(row['comments']))}</td>
+          <td><button class=\"comment-link\" data-pr-title=\"{html.escape(row['title'])}\" data-comments=\"{comments_payload}\">{html.escape(str(row['comments']))}</button></td>
           <td>{html.escape(str(row['resolved_comments_latest']))}</td>
           <td>{html.escape(str(row['remaining_comments_latest']))}</td>
           <td>{html.escape(str(row['updated_days_ago']))}</td>
@@ -535,6 +552,16 @@ def render_html(pr_rows, repo_user, repo_rows, jira_tickets):
     .fork {{ background: #1d4ed8; color: #dbeafe; }}
     .muted {{ color: #94a3b8; }}
     .section-meta {{ color: #94a3b8; margin-bottom: 10px; }}
+    .comment-link {{ background: none; border: none; color: #93c5fd; cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }}
+    .modal-backdrop {{ display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); z-index: 1000; align-items: center; justify-content: center; }}
+    .modal-backdrop.open {{ display: flex; }}
+    .modal {{ width: min(900px, 92vw); max-height: 84vh; overflow: auto; background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 20px; box-shadow: 0 25px 80px rgba(0,0,0,.45); }}
+    .modal-header {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 16px; }}
+    .modal-title {{ font-size: 20px; font-weight: 700; margin: 0; }}
+    .modal-close {{ background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 8px; padding: 6px 10px; cursor: pointer; }}
+    .comment-card {{ border: 1px solid #1f2937; border-radius: 10px; padding: 14px; margin-bottom: 12px; background: #0b1220; }}
+    .comment-meta {{ color: #94a3b8; font-size: 13px; margin-bottom: 8px; }}
+    .comment-body {{ white-space: pre-wrap; line-height: 1.45; }}
   </style>
 </head>
 <body>
@@ -600,6 +627,81 @@ def render_html(pr_rows, repo_user, repo_rows, jira_tickets):
       {''.join(jira_cards) if jira_cards else '<tr><td colspan="8">No matching Jira tickets found.</td></tr>'}
     </tbody>
   </table>
+  <div id="comment-modal-backdrop" class="modal-backdrop" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="comment-modal-title">
+      <div class="modal-header">
+        <h3 id="comment-modal-title" class="modal-title">PR Comments</h3>
+        <button id="comment-modal-close" class="modal-close" type="button">Close</button>
+      </div>
+      <div id="comment-modal-content"></div>
+    </div>
+  </div>
+  <script>
+    const backdrop = document.getElementById('comment-modal-backdrop');
+    const closeBtn = document.getElementById('comment-modal-close');
+    const titleEl = document.getElementById('comment-modal-title');
+    const contentEl = document.getElementById('comment-modal-content');
+
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
+    function closeModal() {
+      backdrop.classList.remove('open');
+      backdrop.setAttribute('aria-hidden', 'true');
+      contentEl.innerHTML = '';
+    }
+
+    function openCommentsModal(prTitle, comments) {
+      titleEl.textContent = `PR Comments — ${prTitle}`;
+      if (!comments.length) {
+        contentEl.innerHTML = '<p class="muted">No review comments found for this PR.</p>';
+      } else {
+        contentEl.innerHTML = comments.map(comment => {
+          const metaParts = [
+            comment.user || 'unknown user',
+            comment.path || 'no file',
+            comment.line ? `line ${comment.line}` : null,
+            comment.state || null,
+            comment.created_at || null,
+            comment.html_url ? `<a href="${escapeHtml(comment.html_url)}" target="_blank" rel="noreferrer">open</a>` : null
+          ].filter(Boolean);
+          return `
+            <div class="comment-card">
+              <div class="comment-meta">${metaParts.map(part => `<span>${part}</span>`).join(' · ')}</div>
+              <div class="comment-body">${escapeHtml(comment.body || '')}</div>
+            </div>
+          `;
+        }).join('');
+      }
+      backdrop.classList.add('open');
+      backdrop.setAttribute('aria-hidden', 'false');
+    }
+
+    document.querySelectorAll('.comment-link').forEach(button => {
+      button.addEventListener('click', () => {
+        const prTitle = button.dataset.prTitle || 'PR';
+        let comments = [];
+        try {
+          comments = JSON.parse(button.dataset.comments || '[]');
+        } catch (_) {}
+        openCommentsModal(prTitle, comments);
+      });
+    });
+
+    closeBtn.addEventListener('click', closeModal);
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) closeModal();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeModal();
+    });
+  </script>
 </body>
 </html>
 """
